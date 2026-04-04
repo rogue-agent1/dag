@@ -1,96 +1,185 @@
 #!/usr/bin/env python3
-"""dag — DAG with cycle detection, topological sort, critical path. Zero deps."""
-from collections import deque
+"""dag - Directed acyclic graph with topological sort, critical path, and dependency resolution."""
+
+import sys, json
+from collections import defaultdict, deque
 
 class DAG:
     def __init__(self):
-        self.nodes = {}  # node -> {'edges': [(target, weight)], 'data': any}
+        self.nodes = {}  # id -> {label, weight}
+        self.edges = defaultdict(set)
+        self.redges = defaultdict(set)
 
-    def add_node(self, name, data=None):
-        self.nodes.setdefault(name, {'edges': [], 'data': data})
+    def add_node(self, nid, label=None, weight=1):
+        self.nodes[nid] = {'label': label or nid, 'weight': weight}
 
-    def add_edge(self, src, dst, weight=1):
-        self.add_node(src); self.add_node(dst)
-        if self._creates_cycle(src, dst):
-            raise ValueError(f"Edge {src}->{dst} would create cycle")
-        self.nodes[src]['edges'].append((dst, weight))
-
-    def _creates_cycle(self, src, dst):
-        visited = set()
-        stack = [dst]
-        while stack:
-            node = stack.pop()
-            if node == src: return True
-            if node in visited: continue
-            visited.add(node)
-            stack.extend(t for t, _ in self.nodes.get(node, {}).get('edges', []))
-        return False
+    def add_edge(self, src, dst):
+        if src not in self.nodes: self.add_node(src)
+        if dst not in self.nodes: self.add_node(dst)
+        self.edges[src].add(dst)
+        self.redges[dst].add(src)
 
     def topo_sort(self):
-        in_degree = {n: 0 for n in self.nodes}
+        indeg = {n: 0 for n in self.nodes}
         for n in self.nodes:
-            for t, _ in self.nodes[n]['edges']:
-                in_degree[t] += 1
-        q = deque(n for n in self.nodes if in_degree[n] == 0)
-        result = []
+            for d in self.edges[n]:
+                indeg[d] += 1
+        q = deque(n for n, d in indeg.items() if d == 0)
+        order = []
         while q:
-            node = q.popleft()
-            result.append(node)
-            for t, _ in self.nodes[node]['edges']:
-                in_degree[t] -= 1
-                if in_degree[t] == 0: q.append(t)
-        return result if len(result) == len(self.nodes) else None
+            n = q.popleft()
+            order.append(n)
+            for d in self.edges[n]:
+                indeg[d] -= 1
+                if indeg[d] == 0:
+                    q.append(d)
+        if len(order) != len(self.nodes):
+            return None  # cycle
+        return order
+
+    def has_cycle(self):
+        return self.topo_sort() is None
 
     def critical_path(self):
         order = self.topo_sort()
-        if not order: return None, 0
+        if not order: return None
         dist = {n: 0 for n in self.nodes}
         pred = {n: None for n in self.nodes}
-        for node in order:
-            for target, weight in self.nodes[node]['edges']:
-                if dist[node] + weight > dist[target]:
-                    dist[target] = dist[node] + weight
-                    pred[target] = node
+        for n in order:
+            for d in self.edges[n]:
+                new_dist = dist[n] + self.nodes[d]['weight']
+                if new_dist > dist[d]:
+                    dist[d] = new_dist
+                    pred[d] = n
         end = max(dist, key=dist.get)
         path = []
-        while end:
+        while end is not None:
             path.append(end)
             end = pred[end]
-        return path[::-1], dist[path[0]]
+        path.reverse()
+        return path, dist[path[-1]]
 
-    def ancestors(self, node):
-        result = set()
-        for n in self.nodes:
-            for t, _ in self.nodes[n]['edges']:
-                if t == node: result.add(n); result |= self.ancestors(n)
-        return result
+    def layers(self):
+        order = self.topo_sort()
+        if not order: return None
+        layer = {}
+        for n in order:
+            deps = self.redges[n]
+            layer[n] = max((layer[d] for d in deps), default=-1) + 1
+        result = defaultdict(list)
+        for n, l in layer.items():
+            result[l].append(n)
+        return dict(sorted(result.items()))
 
-    def descendants(self, node):
-        result = set()
-        for t, _ in self.nodes[node]['edges']:
-            result.add(t); result |= self.descendants(t)
-        return result
+    def roots(self):
+        return [n for n in self.nodes if not self.redges[n]]
+
+    def leaves(self):
+        return [n for n in self.nodes if not self.edges[n]]
+
+    def transitive_deps(self, nid):
+        visited = set()
+        q = deque(self.redges[nid])
+        while q:
+            n = q.popleft()
+            if n in visited: continue
+            visited.add(n)
+            q.extend(self.redges[n])
+        return visited
+
+    def transitive_dependents(self, nid):
+        visited = set()
+        q = deque(self.edges[nid])
+        while q:
+            n = q.popleft()
+            if n in visited: continue
+            visited.add(n)
+            q.extend(self.edges[n])
+        return visited
+
+def parse_dag(args):
+    dag = DAG()
+    for a in args:
+        if '->' in a:
+            src, dst = a.split('->', 1)
+            if ':' in src:
+                src, w = src.rsplit(':', 1)
+                dag.add_node(src, weight=int(w))
+            dag.add_edge(src, dst)
+        elif ':' in a:
+            nid, w = a.rsplit(':', 1)
+            dag.add_node(nid, weight=int(w))
+        else:
+            dag.add_node(a)
+    return dag
+
+def cmd_sort(args):
+    dag = parse_dag(args)
+    order = dag.topo_sort()
+    if order is None:
+        print("ERROR: Cycle detected!", file=sys.stderr); sys.exit(1)
+    print("Topological order:")
+    for i, n in enumerate(order):
+        print(f"  {i+1}. {dag.nodes[n]['label']}")
+
+def cmd_layers(args):
+    dag = parse_dag(args)
+    layers = dag.layers()
+    if layers is None:
+        print("ERROR: Cycle detected!", file=sys.stderr); sys.exit(1)
+    print("Execution layers (parallelizable within each):")
+    for l, nodes in layers.items():
+        labels = [dag.nodes[n]['label'] for n in nodes]
+        print(f"  Layer {l}: {', '.join(labels)}")
+
+def cmd_critical(args):
+    dag = parse_dag(args)
+    result = dag.critical_path()
+    if result is None:
+        print("ERROR: Cycle detected!", file=sys.stderr); sys.exit(1)
+    path, cost = result
+    labels = [dag.nodes[n]['label'] for n in path]
+    print(f"Critical path (cost {cost}):")
+    print(f"  {' → '.join(labels)}")
+
+def cmd_deps(args):
+    dag = parse_dag(args[:-1])
+    target = args[-1]
+    deps = dag.transitive_deps(target)
+    dependents = dag.transitive_dependents(target)
+    print(f"Node: {target}")
+    print(f"Dependencies ({len(deps)}): {', '.join(sorted(deps)) or '(none)'}")
+    print(f"Dependents ({len(dependents)}): {', '.join(sorted(dependents)) or '(none)'}")
+
+def cmd_validate(args):
+    dag = parse_dag(args)
+    has_cycle = dag.has_cycle()
+    roots = dag.roots()
+    leaves = dag.leaves()
+    print(f"Nodes: {len(dag.nodes)}")
+    print(f"Edges: {sum(len(v) for v in dag.edges.values())}")
+    print(f"Cycle: {'YES ✗' if has_cycle else 'No ✓'}")
+    print(f"Roots: {', '.join(roots)}")
+    print(f"Leaves: {', '.join(leaves)}")
+    sys.exit(1 if has_cycle else 0)
+
+CMDS = {
+    'sort': (cmd_sort, 'A->B C->D ... — topological sort'),
+    'layers': (cmd_layers, 'A->B ... — parallel execution layers'),
+    'critical': (cmd_critical, 'A:W->B B:W->C ... — critical path'),
+    'deps': (cmd_deps, 'A->B ... NODE — transitive dependencies'),
+    'validate': (cmd_validate, 'A->B ... — validate DAG (cycle detection)'),
+}
 
 def main():
-    dag = DAG()
-    tasks = [("design",3),("frontend",5),("backend",8),("database",4),
-             ("testing",3),("deploy",1)]
-    for name, dur in tasks:
-        dag.add_node(name, dur)
-    dag.add_edge("design","frontend",5); dag.add_edge("design","backend",8)
-    dag.add_edge("design","database",4); dag.add_edge("frontend","testing",3)
-    dag.add_edge("backend","testing",3); dag.add_edge("database","backend",8)
-    dag.add_edge("testing","deploy",1)
-    print("DAG (Project Schedule):\n")
-    print(f"  Topo order: {dag.topo_sort()}")
-    path, length = dag.critical_path()
-    print(f"  Critical path: {' -> '.join(path)} (length={length})")
-    print(f"  Ancestors of testing: {dag.ancestors('testing')}")
-    print(f"  Descendants of design: {dag.descendants('design')}")
-    try:
-        dag.add_edge("deploy", "design")
-    except ValueError as e:
-        print(f"  Cycle detection: {e}")
+    if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help'):
+        print("Usage: dag <command> [args...]")
+        for n, (_, d) in sorted(CMDS.items()):
+            print(f"  {n:10s} {d}")
+        sys.exit(0)
+    cmd = sys.argv[1]
+    if cmd not in CMDS: print(f"Unknown: {cmd}", file=sys.stderr); sys.exit(1)
+    CMDS[cmd][0](sys.argv[2:])
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
